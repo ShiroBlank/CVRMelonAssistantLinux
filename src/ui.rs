@@ -88,24 +88,55 @@ pub fn build_ui(app: &Application) {
         // The file must be named <app-id>.desktop and have Icon=<app-id>.
         let desktop_dir = data_dir.join("applications");
         let _ = std::fs::create_dir_all(&desktop_dir);
-        let desktop_path = desktop_dir.join(format!("{}.desktop", APP_ID));
-        let binary_path = std::env::current_exe()
-            .unwrap_or_else(|_| std::path::PathBuf::from("cvr-melon-assistant"));
-        let desktop_content = format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name={}\n\
-             Exec={}\n\
-             Icon={}\n\
-             Categories=Game;Utility;\n\
-             StartupWMClass={}\n\
-             StartupNotify=true\n",
-            APP_NAME,
-            binary_path.display(),
-            APP_ID,
-            APP_ID,
-        );
-        let _ = std::fs::write(&desktop_path, &desktop_content);
+        let desktop_name = format!("{}.desktop", APP_ID);
+        let desktop_path = desktop_dir.join(&desktop_name);
+
+        // A package manager (yay, paru, pacman…) installs its own launcher system-wide.
+        // A copy in ~/.local/share/applications would override it, so only write one
+        // when no system-wide launcher exists.
+        let system_desktop_installed = ["/usr/share/applications", "/usr/local/share/applications"]
+            .iter()
+            .any(|d| std::path::Path::new(d).join(&desktop_name).exists());
+
+        if system_desktop_installed {
+            // Remove a stale launcher left behind by an earlier run (e.g. one pointing
+            // into a temporary AppImage mount) so the packaged one is used again.
+            if let Ok(existing) = std::fs::read_to_string(&desktop_path) {
+                if existing.contains("/.mount_") || existing.contains("/tmp/") {
+                    let _ = std::fs::remove_file(&desktop_path);
+                }
+            }
+        } else {
+            // Inside an AppImage current_exe() points into a temporary mount that vanishes
+            // on exit; $APPIMAGE is the persistent path of the .AppImage file itself.
+            let binary_path = std::env::var_os("APPIMAGE")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("cvr-melon-assistant"));
+            // Quote the path per the Desktop Entry spec so spaces don't split it.
+            let exec = format!(
+                "\"{}\"",
+                binary_path.display().to_string()
+                    .replace('\\', "\\\\").replace('"', "\\\"")
+                    .replace('`', "\\`").replace('$', "\\$")
+            );
+            let desktop_content = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name={}\n\
+                 Exec={}\n\
+                 Icon={}\n\
+                 Categories=Game;Utility;\n\
+                 StartupWMClass={}\n\
+                 StartupNotify=true\n",
+                APP_NAME,
+                exec,
+                APP_ID,
+                APP_ID,
+            );
+            let _ = std::fs::write(&desktop_path, &desktop_content);
+        }
 
         // ── 3. Flush the icon theme cache ────────────────────────────────────
         // gtk-update-icon-cache tells GTK (and some compositors) about the new icon.
