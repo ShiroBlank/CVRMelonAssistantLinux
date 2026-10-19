@@ -27,6 +27,9 @@ struct AppState {
 
 type SharedState = Arc<Mutex<AppState>>;
 
+/// Label of the toolbar button that installs, updates and removes mods to match the checkboxes.
+const APPLY_LABEL: &str = "Apply Changes";
+
 // ── Entry point ────────────────────────────────────────────────────────────────
 
 pub fn build_ui(app: &Application) {
@@ -314,9 +317,8 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
     toolbar.add_css_class("toolbar");
 
     let load_btn     = Button::with_label("Refresh Mod List");
-    let install_btn  = Button::with_label("Install Selected");
+    let install_btn  = Button::with_label(APPLY_LABEL);
     let update_btn   = Button::with_label("Update Outdated");
-    let uninstall_btn = Button::with_label("Uninstall Selected");
     let select_all   = Button::with_label("☑ All");
     let deselect_all = Button::with_label("☐ None");
     let search = SearchEntry::new();
@@ -326,14 +328,12 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
     load_btn.add_css_class("action-button");
     install_btn.add_css_class("install-button");
     update_btn.add_css_class("update-button");
-    uninstall_btn.add_css_class("danger-button");
     select_all.add_css_class("small-button");
     deselect_all.add_css_class("small-button");
 
     toolbar.append(&load_btn);
     toolbar.append(&install_btn);
     toolbar.append(&update_btn);
-    toolbar.append(&uninstall_btn);
     toolbar.append(&select_all);
     toolbar.append(&deselect_all);
     toolbar.append(&search);
@@ -432,7 +432,7 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
         });
     }
 
-    // ── Wire: Install Selected ────────────────────────────────────────────────
+    // ── Wire: Apply Changes (install / update checked, remove unchecked) ───────
     {
         let listbox = listbox.clone();
         let state = state.clone();
@@ -440,86 +440,154 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
         let update_btn = update_btn.clone();
         install_btn.connect_clicked(move |b| {
             let checked = collect_checked_mod_ids(&listbox);
-            if checked.is_empty() {
-                show_error("Nothing selected", "Check the boxes next to mods you want to install.");
-                return;
-            }
-            b.set_sensitive(false);
-            b.set_label("Installing…");
-            let st = state.clone();
-            let lb = listbox.clone();
-            let cl = count_label.clone();
-            let ub = update_btn.clone();
-            let bc = b.clone();
-            let dir = match st.lock().unwrap().install_dir.clone() {
+            let dir = match state.lock().unwrap().install_dir.clone() {
                 Some(d) => d,
                 None => {
                     show_error("No install directory", "Set your ChilloutVR path in Options.");
-                    bc.set_sensitive(true);
-                    bc.set_label("Install Selected");
                     return;
                 }
             };
-            let mods_snapshot = st.lock().unwrap().mods.clone();
+            let mods_snapshot = state.lock().unwrap().mods.clone();
             let all_mods = mods_snapshot.clone();
+
+            // Checked mods: install if missing, update if outdated, otherwise leave alone.
             let mut skipped_up_to_date = 0usize;
-            let targets: Vec<Mod> = mods_snapshot.into_iter()
-                .filter(|m| checked.contains(&m._id))
-                .filter(|m| !m.is_unverified)  // never auto-install unverified mods
-                .filter(|m| {
-                    // Skip mods that are already installed at the latest (or newer)
-                    // version. mod_has_update returns false for not-installed mods,
-                    // so allow those through too.
-                    if m.installed_file_path.is_none() || install::mod_has_update(m) {
-                        true
-                    } else {
-                        skipped_up_to_date += 1;
-                        false
-                    }
+            let mut to_install: Vec<Mod> = Vec::new();
+            let mut to_update: Vec<Mod> = Vec::new();
+            for m in mods_snapshot.iter().filter(|m| checked.contains(&m._id) && !m.is_unverified) {
+                if m.installed_file_path.is_none() {
+                    to_install.push(m.clone());
+                } else if install::mod_has_update(m) {
+                    to_update.push(m.clone());
+                } else {
+                    skipped_up_to_date += 1;
+                }
+            }
+
+            // Unchecked mods that are currently installed: remove them from disk.
+            // Unverified (not in CVRMG) mods are never in `state.mods`, so they are never touched.
+            let mut seen_paths: HashSet<String> = HashSet::new();
+            let to_delete: Vec<(String, String)> = mods_snapshot.iter()
+                .filter(|m| !checked.contains(&m._id))
+                .filter_map(|m| {
+                    let path = m.installed_file_path.clone()?;
+                    if !seen_paths.insert(path.clone()) { return None; }
+                    let name = m.versions.first()
+                        .map(|v| v.name.clone())
+                        .unwrap_or_else(|| "Unknown".into());
+                    Some((name, path))
                 })
                 .collect();
-            crate::spawn_async(
-                async move {
-                    let mut ok = 0usize;
-                    let mut fail = 0usize;
-                    for m in &targets {
-                        match install::install_mod(m, &dir, &all_mods).await {
-                            Ok(_)  => ok += 1,
-                            Err(_) => fail += 1,
-                        }
-                    }
-                    Ok((ok, fail, skipped_up_to_date, dir))
-                },
-                move |result| {
-                    match result {
-                        Ok((ok, fail, skipped, _dir)) => {
-                            crate::spawn_async(
-                                fetch_mod_data(st.clone()),
-                                move |r| {
-                                    if let Ok((mods, unverified, flags)) = r {
-                                        let n = populate_mod_list(&lb, &cl, &st, mods, unverified, flags);
-                                        if n > 0 { ub.set_label(&format!("Update Outdated ({})", n)); }
-                                        else     { ub.set_label("Update Outdated"); }
-                                    }
-                                    let msg = if skipped > 0 {
-                                        format!("{} installed, {} already up to date, {} failed.", ok, skipped, fail)
-                                    } else {
-                                        format!("{} installed, {} failed.", ok, fail)
-                                    };
-                                    show_info("Install complete", &msg);
+
+            if to_install.is_empty() && to_update.is_empty() && to_delete.is_empty() {
+                show_info("No changes", "Nothing to do — the installed mods already match your selection.");
+                return;
+            }
+
+            let do_apply = {
+                let state = state.clone();
+                let listbox = listbox.clone();
+                let count_label = count_label.clone();
+                let update_btn = update_btn.clone();
+                let b = b.clone();
+                let to_delete = to_delete.clone();
+                move || {
+                    b.set_sensitive(false);
+                    b.set_label("Applying…");
+                    let st = state.clone();
+                    let lb = listbox.clone();
+                    let cl = count_label.clone();
+                    let ub = update_btn.clone();
+                    let bc = b.clone();
+                    crate::spawn_async(
+                        async move {
+                            let mut installed = 0usize;
+                            let mut updated = 0usize;
+                            let mut deleted = 0usize;
+                            let mut install_failed = 0usize;
+                            let mut delete_failed = 0usize;
+                            for m in &to_install {
+                                match install::install_mod(m, &dir, &all_mods).await {
+                                    Ok(_)  => installed += 1,
+                                    Err(_) => install_failed += 1,
+                                }
+                            }
+                            for m in &to_update {
+                                match install::install_mod(m, &dir, &all_mods).await {
+                                    Ok(_)  => updated += 1,
+                                    Err(_) => install_failed += 1,
+                                }
+                            }
+                            for (_name, path) in &to_delete {
+                                match install::uninstall_mod(path) {
+                                    Ok(_)  => deleted += 1,
+                                    Err(_) => delete_failed += 1,
+                                }
+                            }
+                            Ok((installed, updated, deleted, skipped_up_to_date, install_failed, delete_failed))
+                        },
+                        move |result| {
+                            match result {
+                                Ok((installed, updated, deleted, skipped, install_failed, delete_failed)) => {
+                                    crate::spawn_async(
+                                        fetch_mod_data(st.clone()),
+                                        move |r| {
+                                            if let Ok((mods, unverified, flags)) = r {
+                                                let n = populate_mod_list(&lb, &cl, &st, mods, unverified, flags);
+                                                if n > 0 { ub.set_label(&format!("Update Outdated ({})", n)); }
+                                                else     { ub.set_label("Update Outdated"); }
+                                            }
+                                            let mut lines: Vec<String> = Vec::new();
+                                            if installed > 0 { lines.push(format!("{} mod(s) installed", installed)); }
+                                            if updated > 0   { lines.push(format!("{} mod(s) updated", updated)); }
+                                            if deleted > 0   { lines.push(format!("{} mod(s) deleted", deleted)); }
+                                            if skipped > 0   { lines.push(format!("{} mod(s) already up to date", skipped)); }
+                                            if install_failed > 0 { lines.push(format!("{} install/update(s) failed", install_failed)); }
+                                            if delete_failed > 0  { lines.push(format!("{} deletion(s) failed", delete_failed)); }
+                                            show_info("Changes applied", &lines.join("\n"));
+                                            bc.set_sensitive(true);
+                                            bc.set_label(APPLY_LABEL);
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    show_error("Apply failed", &e.to_string());
                                     bc.set_sensitive(true);
-                                    bc.set_label("Install Selected");
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            show_error("Install failed", &e.to_string());
-                            bc.set_sensitive(true);
-                            bc.set_label("Install Selected");
-                        }
-                    }
-                },
+                                    bc.set_label(APPLY_LABEL);
+                                }
+                            }
+                        },
+                    );
+                }
+            };
+
+            // Only deletions are destructive, so only they need confirmation.
+            if to_delete.is_empty() || !Config::load().confirm_uninstall {
+                do_apply();
+                return;
+            }
+
+            let detail = format!(
+                "This will permanently delete {} mod file(s) because they are unchecked:\n\n{}\n\nThis cannot be undone.",
+                to_delete.len(),
+                to_delete.iter().map(|(n, _)| format!("  • {}", n)).collect::<Vec<_>>().join("\n")
             );
+
+            // gtk4 0.7 AlertDialog uses button arrays indexed by position.
+            // Index 0 = "Cancel", index 1 = "Apply"
+            let dialog = AlertDialog::builder()
+                .message("Delete unchecked mods?")
+                .detail(&detail)
+                .buttons(["Cancel", "Apply"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+
+            dialog.choose(None::<&gtk4::Window>, None::<&gio::Cancellable>, move |response| {
+                if response == Ok(1) {
+                    do_apply();
+                }
+            });
         });
     }
 
@@ -623,107 +691,6 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
                     }
                 },
             );
-        });
-    }
-
-    // ── Wire: Uninstall Selected ──────────────────────────────────────────────
-    {
-        let listbox = listbox.clone();
-        let state = state.clone();
-        let count_label = count_label.clone();
-        let update_btn = update_btn.clone();
-        uninstall_btn.connect_clicked(move |b| {
-            let checked = collect_checked_mod_ids(&listbox);
-            if checked.is_empty() {
-                show_error("Nothing selected", "Check the boxes next to mods you want to uninstall.");
-                return;
-            }
-
-            // Build mod names for the confirmation message
-            let mod_names: Vec<String> = {
-                let s = state.lock().unwrap();
-                s.mods.iter()
-                    .filter(|m| checked.contains(&m._id) && m.installed_file_path.is_some())
-                    .map(|m| m.versions.first()
-                        .map(|v| v.name.clone())
-                        .unwrap_or_else(|| "Unknown".into()))
-                    .collect()
-            };
-
-            let confirm = Config::load().confirm_uninstall;
-
-            // Clone everything needed by both the immediate path and the dialog callback
-            let do_uninstall = {
-                let state = state.clone();
-                let listbox = listbox.clone();
-                let count_label = count_label.clone();
-                let update_btn = update_btn.clone();
-                let b = b.clone();
-                let checked = checked.clone();
-                move || {
-                    b.set_sensitive(false);
-                    let st = state.clone();
-                    let lb = listbox.clone();
-                    let cl = count_label.clone();
-                    let ub = update_btn.clone();
-                    let bc = b.clone();
-                    let mods_snapshot = st.lock().unwrap().mods.clone();
-                    let mut ok = 0usize;
-                    for m in &mods_snapshot {
-                        if checked.contains(&m._id) {
-                            if let Some(path) = &m.installed_file_path {
-                                if install::uninstall_mod(path).is_ok() { ok += 1; }
-                            }
-                        }
-                    }
-                    crate::spawn_async(
-                        fetch_mod_data(st.clone()),
-                        move |result| {
-                            if let Ok((mods, unverified, flags)) = result {
-                                let n = populate_mod_list(&lb, &cl, &st, mods, unverified, flags);
-                                if n > 0 { ub.set_label(&format!("Update Outdated ({})", n)); }
-                                else     { ub.set_label("Update Outdated"); }
-                            }
-                            show_info("Uninstall complete", &format!("{} mod(s) removed.", ok));
-                            bc.set_sensitive(true);
-                            bc.set_label("Uninstall Selected");
-                        },
-                    );
-                }
-            };
-
-            if !confirm {
-                do_uninstall();
-                return;
-            }
-
-            // Build confirmation message listing the mods to be removed
-            let detail = if mod_names.is_empty() {
-                "This will permanently delete the selected mod files.".to_string()
-            } else {
-                format!(
-                    "This will permanently delete {} mod file(s):\n\n{}\n\nThis cannot be undone.",
-                    mod_names.len(),
-                    mod_names.iter().map(|n| format!("  • {}", n)).collect::<Vec<_>>().join("\n")
-                )
-            };
-
-            // gtk4 0.7 AlertDialog uses button arrays indexed by position.
-            // Index 0 = "Cancel", index 1 = "Uninstall"
-            let dialog = AlertDialog::builder()
-                .message("Uninstall mods?")
-                .detail(&detail)
-                .buttons(["Cancel", "Uninstall"])
-                .cancel_button(0)
-                .default_button(0)
-                .build();
-
-            dialog.choose(None::<&gtk4::Window>, None::<&gio::Cancellable>, move |response| {
-                // Button index 1 = "Uninstall"
-                if response == Ok(1) {
-                    do_uninstall();
-                }
-            });
         });
     }
 

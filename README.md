@@ -15,8 +15,7 @@ Ported and maintained by **[Kneesox](https://kneesox.moe)**.
 
 ## Features
 
-- Auto-detects ChilloutVR via Steam on Linux (`~/.local/share/Steam`, Steam Deck, Flatpak and many more)
-- Parse melonloader logs and breakdown issues, ported from lumbot in the cvrmg discord
+- Auto-detects ChilloutVR via Steam on Linux (`~/.local/share/Steam`, Steam Deck, Flatpak)
 - Browse, install, and uninstall mods from the CVRMG mod repository
 - Detect and update outdated mods using version data read directly from each mod's DLL
 - Install / update / remove MelonLoader
