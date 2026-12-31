@@ -470,7 +470,7 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
         let count_label = count_label.clone();
         let update_btn = update_btn.clone();
         install_btn.connect_clicked(move |b| {
-            let checked = collect_checked_mod_ids(&listbox);
+            let (listed, checked) = collect_mod_ids(&listbox);
             let dir = match state.lock().unwrap().install_dir.clone() {
                 Some(d) => d,
                 None => {
@@ -497,18 +497,8 @@ fn build_mods_tab(state: &SharedState) -> (Box, ListBox, Button, Button, Label) 
 
             // Unchecked mods that are currently installed: remove them from disk.
             // Unverified (not in CVRMG) mods are never in `state.mods`, so they are never touched.
-            let mut seen_paths: HashSet<String> = HashSet::new();
-            let to_delete: Vec<(String, String)> = mods_snapshot.iter()
-                .filter(|m| !checked.contains(&m._id))
-                .filter_map(|m| {
-                    let path = m.installed_file_path.clone()?;
-                    if !seen_paths.insert(path.clone()) { return None; }
-                    let name = m.versions.first()
-                        .map(|v| v.name.clone())
-                        .unwrap_or_else(|| "Unknown".into());
-                    Some((name, path))
-                })
-                .collect();
+            // Mods without a row (hidden quarantined ones) are skipped too.
+            let to_delete = install::mods_to_delete(&mods_snapshot, &listed, &checked);
 
             if to_install.is_empty() && to_update.is_empty() && to_delete.is_empty() {
                 show_info("No changes", "Nothing to do — the installed mods already match your selection.");
@@ -1503,13 +1493,19 @@ fn build_melon_loader_tab(state: &SharedState)
                 Some(d) => d,
                 None => { sl.set_label("No install directory set"); return; }
             };
-            let is_installed  = install::is_melon_loader_installed(&dir);
+            let ml_state      = install::melon_loader_state(&dir);
+            let is_installed  = ml_state == install::MelonLoaderState::Installed;
             let installed_ver = install::get_installed_melon_loader_version(&dir);
             // Update local labels immediately (no network needed for these)
             if is_installed {
                 sl.set_label("MelonLoader is installed");
                 sl.remove_css_class("status-err");
                 sl.add_css_class("status-ok");
+                ivl.set_label(installed_ver.as_deref().unwrap_or("(version unknown)"));
+            } else if ml_state == install::MelonLoaderState::NeedsRepair {
+                sl.set_label("MelonLoader is installed but cannot load under Proton — click Install / Update");
+                sl.remove_css_class("status-ok");
+                sl.add_css_class("status-err");
                 ivl.set_label(installed_ver.as_deref().unwrap_or("(version unknown)"));
             } else {
                 sl.set_label("MelonLoader is NOT installed");
@@ -1575,6 +1571,7 @@ fn build_melon_loader_tab(state: &SharedState)
                     match result {
                         Ok(dir) => {
                             sl.set_label("MelonLoader installed successfully!");
+                            sl.remove_css_class("status-err");
                             sl.add_css_class("status-ok");
                             let new_ver = install::get_installed_melon_loader_version(&dir)
                                 .unwrap_or_else(|| "(unknown)".into());
@@ -1585,7 +1582,7 @@ fn build_melon_loader_tab(state: &SharedState)
                         Err(e) => {
                             sl.set_label("Install failed");
                             sl.add_css_class("status-err");
-                            show_error("Install failed", &e.to_string());
+                            show_error("Install failed", &format!("{:#}", e));
                         }
                     }
                     bc.set_sensitive(true);
@@ -1608,7 +1605,7 @@ fn build_melon_loader_tab(state: &SharedState)
                 show_error("No install directory", "Set the ChilloutVR path in Options first.");
                 return;
             };
-            if !install::is_melon_loader_installed(&dir) {
+            if install::melon_loader_state(&dir) == install::MelonLoaderState::Missing {
                 show_info("Not installed", "MelonLoader is not currently installed.");
                 return;
             }
@@ -1950,22 +1947,21 @@ fn wire_dir_entry(entry: &Entry, state: &SharedState) {
     });
 }
 
-/// Collect mod IDs from checked CheckButton widgets inside a ListBox.
-fn collect_checked_mod_ids(listbox: &ListBox) -> Vec<i64> {
-    let mut ids = Vec::new();
+/// Collect the mod IDs that have a row in the ListBox, and the subset that is checked.
+fn collect_mod_ids(listbox: &ListBox) -> (HashSet<i64>, HashSet<i64>) {
+    let (mut listed, mut checked) = (HashSet::new(), HashSet::new());
     let mut row = listbox.first_child();
     while let Some(r) = row {
         let next = r.next_sibling();
         if let Some(check) = find_check_in_widget(&r) {
-            if check.is_active() {
-                if let Ok(id) = check.widget_name().parse::<i64>() {
-                    ids.push(id);
-                }
+            if let Ok(id) = check.widget_name().parse::<i64>() {
+                listed.insert(id);
+                if check.is_active() { checked.insert(id); }
             }
         }
         row = next;
     }
-    ids
+    (listed, checked)
 }
 
 fn set_all_checks(listbox: &ListBox, active: bool) {

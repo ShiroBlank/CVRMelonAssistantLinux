@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use anyhow::{Result, Context};
 use zip::ZipArchive;
 use crate::api;
@@ -9,13 +11,65 @@ use crate::models::Mod;
 
 // ── MelonLoader ───────────────────────────────────────────────────────────────
 
-pub fn is_melon_loader_installed(install_dir: &Path) -> bool {
-    // ChilloutVR always runs via Proton (Windows game). MelonLoader installs
-    // version.dll as a proxy loader alongside MelonLoader/ directory containing
-    // the managed assemblies. We check for both to confirm a real install.
-    let version_dll = install_dir.join("version.dll");
-    let ml_dir      = install_dir.join("MelonLoader");
-    version_dll.exists() && ml_dir.exists()
+/// Proxy DLL name used on Linux. It has to match the `version=n,b` override in the
+/// Steam launch options, otherwise Wine loads its own DLL and MelonLoader never starts.
+const PROXY_NAME: &str = "version.dll";
+
+/// Other names MelonLoader's proxy can have. 0.7.4+ ships it as winhttp.dll.
+const ALT_PROXY_NAMES: &[&str] = &["winhttp.dll", "winmm.dll", "dinput.dll", "dinput8.dll", "dsound.dll"];
+
+/// 0.7.5+ forwards the proxied functions to this path, which Wine cannot resolve.
+const WINDOWS_ONLY_SYSTEM32: &[u8] = br"\\?\GLOBALROOT\SystemRoot\System32\";
+/// Same directory in a form Wine understands. Must not be longer than the original.
+const WINE_SYSTEM32: &[u8] = br"C:\windows\system32\";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MelonLoaderState {
+    Missing,
+    /// Files are on disk, but Proton will not load them (see PROXY_NAME / WINDOWS_ONLY_SYSTEM32).
+    NeedsRepair,
+    Installed,
+}
+
+pub fn melon_loader_state(install_dir: &Path) -> MelonLoaderState {
+    if !install_dir.join("MelonLoader").exists() {
+        return MelonLoaderState::Missing;
+    }
+    match fs::read(install_dir.join(PROXY_NAME)) {
+        Ok(dll) if contains(&dll, WINDOWS_ONLY_SYSTEM32) => MelonLoaderState::NeedsRepair,
+        Ok(_) => MelonLoaderState::Installed,
+        Err(_) if ALT_PROXY_NAMES.iter().any(|n| is_melon_proxy(&install_dir.join(n))) => {
+            MelonLoaderState::NeedsRepair
+        }
+        Err(_) => MelonLoaderState::Missing,
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// True if the DLL is MelonLoader's proxy, and not another tool's DLL of the same name.
+fn is_melon_proxy(path: &Path) -> bool {
+    fs::read(path).map(|d| contains(&d, b"MelonLoader")).unwrap_or(false)
+}
+
+/// Rewrite the proxy's forwarding paths so Wine can follow them. Strings are replaced in
+/// place and padded with NULs, so nothing else in the file moves. No-op for older proxies.
+fn make_proxy_wine_compatible(dll: &mut [u8]) -> usize {
+    let mut patched = 0;
+    let mut i = 0;
+    while i + WINDOWS_ONLY_SYSTEM32.len() <= dll.len() {
+        if !dll[i..].starts_with(WINDOWS_ONLY_SYSTEM32) { i += 1; continue; }
+        let Some(len) = dll[i..].iter().position(|&b| b == 0) else { break };
+        let mut new = WINE_SYSTEM32.to_vec();
+        new.extend_from_slice(&dll[i + WINDOWS_ONLY_SYSTEM32.len()..i + len]);
+        new.resize(len, 0);
+        dll[i..i + len].copy_from_slice(&new);
+        patched += 1;
+        i += len;
+    }
+    patched
 }
 
 /// Read the installed MelonLoader version from the version file it writes on first run,
@@ -43,7 +97,7 @@ pub fn get_installed_melon_loader_version(install_dir: &Path) -> Option<String> 
     }
 
     // If installed but version unreadable, return a placeholder
-    if is_melon_loader_installed(install_dir) {
+    if melon_loader_state(install_dir) != MelonLoaderState::Missing {
         return Some("(unknown)".to_string());
     }
 
@@ -84,50 +138,132 @@ fn extract_version_from_dll(path: &Path) -> Option<String> {
     None
 }
 
-pub fn remove_melon_loader(install_dir: &Path) -> Result<()> {
-    // The Windows MelonLoader zip drops these files in the game root:
-    //   version.dll  — the proxy loader
+/// Everything in the game root that belongs to the current MelonLoader install.
+fn melon_loader_files(install_dir: &Path) -> Vec<PathBuf> {
+    //   version.dll  — the proxy loader (winhttp.dll in 0.7.4+)
     //   dobby.dll    — hooking library (some versions)
-    // And the MelonLoader/ directory containing all managed assemblies.
-    for f in &[
-        install_dir.join("version.dll"),
-        install_dir.join("dobby.dll"),
-    ] {
-        if f.exists() {
-            fs::remove_file(f).with_context(|| format!("Failed to remove {:?}", f))?;
-        }
-    }
-    let ml_dir = install_dir.join("MelonLoader");
-    if ml_dir.exists() {
-        fs::remove_dir_all(&ml_dir).context("Failed to remove MelonLoader directory")?;
-    }
+    //   MelonLoader/ — all managed assemblies
+    let mut files: Vec<PathBuf> = [PROXY_NAME, "dobby.dll", "MelonLoader"].iter()
+        .map(|n| install_dir.join(n))
+        .filter(|p| p.exists())
+        .collect();
+    // Other mod tools use these names too, so only claim them if they are MelonLoader's.
+    files.extend(ALT_PROXY_NAMES.iter().map(|n| install_dir.join(n)).filter(|p| is_melon_proxy(p)));
+    files
+}
+
+fn remove_path(path: &Path) -> Result<()> {
+    if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
+        .with_context(|| format!("Failed to remove {:?}", path))
+}
+
+pub fn remove_melon_loader(install_dir: &Path) -> Result<()> {
+    for f in melon_loader_files(install_dir) { remove_path(&f)?; }
     Ok(())
 }
 
 pub async fn install_melon_loader(install_dir: &Path) -> Result<()> {
-    remove_melon_loader(install_dir)?;
+    crate::log("INFO", &format!("MelonLoader: downloading {}", api::MELON_LOADER_URL));
+    let result = match api::download_to_bytes(api::MELON_LOADER_URL).await {
+        Ok(bytes) => install_melon_loader_zip(&bytes, install_dir),
+        Err(e) => Err(e.context("Failed to download MelonLoader")),
+    };
+    match &result {
+        Ok(_)  => crate::log("INFO", "MelonLoader: installed"),
+        Err(e) => crate::log("ERROR", &format!("MelonLoader: install failed: {:#}", e)),
+    }
+    result
+}
 
-    let bytes = api::download_to_bytes(api::MELON_LOADER_URL).await
-        .context("Failed to download MelonLoader")?;
+/// Unpack and check the archive in a staging folder first; the current install is only
+/// replaced once that worked, and is put back if the swap itself fails.
+fn install_melon_loader_zip(bytes: &[u8], install_dir: &Path) -> Result<()> {
+    // Inside the game folder so the final moves are renames on the same filesystem.
+    let work = tempfile::Builder::new().prefix(".melonloader-install-").tempdir_in(install_dir)
+        .context("Failed to create a temporary folder in the game directory")?;
+    let staged = work.path().join("new");
+    let backup = work.path().join("old");
+    fs::create_dir(&staged)?;
+    fs::create_dir(&backup)?;
 
-    let cursor = std::io::Cursor::new(bytes);
-    let mut zip = ZipArchive::new(cursor).context("Failed to read MelonLoader zip")?;
-
+    let mut zip = ZipArchive::new(std::io::Cursor::new(bytes)).context("Failed to read MelonLoader zip")?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let out_path = install_dir.join(entry.name());
-        if entry.name().ends_with('/') {
+        let rel = entry.enclosed_name().map(Path::to_path_buf)
+            .with_context(|| format!("Unsafe path in MelonLoader zip: {}", entry.name()))?;
+        let out_path = staged.join(rel);
+        if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() { fs::create_dir_all(parent)?; }
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
-            fs::File::create(&out_path)?.write_all(&buf)?;
+            fs::write(&out_path, &buf)?;
         }
+    }
+    prepare_proxy(&staged)?;
+    if !staged.join("MelonLoader").is_dir() {
+        anyhow::bail!("The MelonLoader zip does not contain a MelonLoader folder");
+    }
+
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Err(e) = swap_in(&staged, &backup, install_dir, &mut moved) {
+        for (from, to) in moved.iter().rev() {
+            if let Err(undo) = fs::rename(to, from) {
+                // Keep the backup on disk rather than letting the temp folder delete it.
+                let kept = work.keep();
+                return Err(e.context(format!(
+                    "Could not restore {:?} ({}). The previous files are in {:?}", from, undo, kept)));
+            }
+        }
+        return Err(e.context("Failed to replace MelonLoader; the previous install was kept"));
     }
 
     fs::create_dir_all(install_dir.join("Mods"))?;
     fs::create_dir_all(install_dir.join("Plugins"))?;
+    Ok(())
+}
+
+/// Make sure the staged proxy is named PROXY_NAME and can be loaded by Wine.
+fn prepare_proxy(staged: &Path) -> Result<()> {
+    let target = staged.join(PROXY_NAME);
+    if !target.exists() {
+        let shipped = ALT_PROXY_NAMES.iter().map(|n| staged.join(n)).find(|p| is_melon_proxy(p))
+            .context("The MelonLoader zip does not contain a known proxy DLL")?;
+        crate::log("INFO", &format!("MelonLoader: installing proxy {:?} as {}",
+            shipped.file_name().unwrap_or_default(), PROXY_NAME));
+        fs::rename(&shipped, &target)?;
+    }
+    let mut dll = fs::read(&target)?;
+    let patched = make_proxy_wine_compatible(&mut dll);
+    if patched > 0 {
+        crate::log("INFO", &format!("MelonLoader: made {} proxy forwards Wine-compatible", patched));
+        fs::write(&target, &dll)?;
+    }
+    Ok(())
+}
+
+/// Move the old install to `backup` and the staged one into place, recording each rename.
+fn swap_in(staged: &Path, backup: &Path, install_dir: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut rename = |from: PathBuf, to: PathBuf| -> Result<()> {
+        fs::rename(&from, &to).with_context(|| format!("Failed to move {:?} to {:?}", from, to))?;
+        moved.push((from, to));
+        Ok(())
+    };
+    let mut old = melon_loader_files(install_dir);
+    let mut new = Vec::new();
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        let dest = install_dir.join(entry.file_name());
+        // Loose files from the archive (e.g. a notice) may exist without being listed above.
+        if dest.exists() && !old.contains(&dest) { old.push(dest.clone()); }
+        new.push((entry.path(), dest));
+    }
+    for path in old {
+        let to = backup.join(path.file_name().context("Invalid file name")?);
+        rename(path, to)?;
+    }
+    for (from, to) in new { rename(from, to)?; }
     Ok(())
 }
 
@@ -388,20 +524,52 @@ pub fn mod_version_outdated(mod_info: &Mod) -> bool {
     mod_has_update(mod_info)
 }
 
+/// Check that a download really is the DLL that CVRMG lists. `hash` is a base64 SHA-256.
+fn verify_mod_download(bytes: &[u8], hash: Option<&str>) -> Result<()> {
+    if !bytes.starts_with(b"MZ") {
+        anyhow::bail!("the server did not return a DLL");
+    }
+    let expected = hash.unwrap_or("").trim();
+    if expected.is_empty() { return Ok(()); }
+    let mut sha = glib::Checksum::new(glib::ChecksumType::Sha256).context("SHA-256 is unavailable")?;
+    sha.update(bytes);
+    let actual = glib::base64_encode(&sha.digest());
+    if actual != expected {
+        anyhow::bail!("its hash does not match CVRMG's (expected {}, got {})", expected, actual);
+    }
+    Ok(())
+}
+
+/// Write the new DLL completely, move it over `target`, and only then remove the old version.
+fn replace_mod_file(bytes: &[u8], target: &Path, existing: Option<&Path>) -> Result<()> {
+    let dir = target.parent().context("Mod path has no parent folder")?;
+    let mut tmp = tempfile::Builder::new().prefix(".mod-download-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target)?;
+
+    if let Some(old) = existing.filter(|p| *p != target) {
+        // On a case-insensitive folder both names can be the same file: don't delete the new one.
+        let id = |p: &Path| fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        if id(old).is_some() && id(old) != id(target) {
+            fs::remove_file(old).with_context(|| format!("Failed to remove the old version {:?}", old))?;
+        }
+    }
+    Ok(())
+}
+
 /// Download a mod and write it to disk. Returns (target_path, raw_bytes).
 /// Does NOT resolve dependencies — use install_mod for the full flow.
 async fn download_and_save(mod_info: &Mod, install_dir: &Path) -> Result<(PathBuf, Vec<u8>)> {
     let version = mod_info.versions.first().context("Mod has no versions")?;
     let download_link = version.download_link.as_deref().context("Mod has no download link")?;
 
-    // Remove existing file if present
-    if let Some(existing) = &mod_info.installed_file_path {
-        let p = Path::new(existing);
-        if p.exists() { fs::remove_file(p)?; }
-    }
-
     let bytes = crate::api::download_to_bytes(download_link).await
         .with_context(|| format!("Failed to download {}", version.name))?;
+    verify_mod_download(&bytes, version.hash.as_deref())
+        .with_context(|| format!("Rejected the download of {}", version.name))?;
 
     // Derive filename from MelonInfoAttribute inside the DLL, fallback to version.name
     let name_from_dll = crate::melon_dll::extract_melon_info(&bytes)
@@ -425,7 +593,8 @@ async fn download_and_save(mod_info: &Mod, install_dir: &Path) -> Result<(PathBu
     let target_dir = install_dir.join(subdir).join(subdir2);
     fs::create_dir_all(&target_dir)?;
     let target_path = target_dir.join(&filename);
-    fs::File::create(&target_path)?.write_all(&bytes)?;
+    replace_mod_file(&bytes, &target_path, mod_info.installed_file_path.as_deref().map(Path::new))
+        .with_context(|| format!("Failed to save {}", version.name))?;
     crate::log("INFO", &format!("Saved '{}' → {:?}", version.name, target_path));
     Ok((target_path, bytes))
 }
@@ -486,6 +655,21 @@ pub async fn install_mod(mod_info: &Mod, install_dir: &Path, all_mods: &[Mod]) -
     Ok(target_path)
 }
 
+/// (name, path) of every installed mod the user unchecked. `listed` holds the mods that have
+/// a row in the list: hidden ones (e.g. quarantined) have no checkbox, so they are kept.
+pub fn mods_to_delete(mods: &[Mod], listed: &HashSet<i64>, checked: &HashSet<i64>) -> Vec<(String, String)> {
+    let mut seen_paths = HashSet::new();
+    mods.iter()
+        .filter(|m| listed.contains(&m._id) && !checked.contains(&m._id))
+        .filter_map(|m| {
+            let path = m.installed_file_path.clone()?;
+            if !seen_paths.insert(path.clone()) { return None; }
+            let name = m.versions.first().map(|v| v.name.clone()).unwrap_or_else(|| "Unknown".into());
+            Some((name, path))
+        })
+        .collect()
+}
+
 pub fn uninstall_mod(file_path: &str) -> Result<()> {
     let p = Path::new(file_path);
     if p.exists() { fs::remove_file(p).with_context(|| format!("Failed to delete {:?}", p))?; }
@@ -501,4 +685,134 @@ pub fn open_folder(path: &str) {
 pub fn calculate_md5(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     Some(format!("{:x}", md5::compute(&bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(forward: &str) -> Vec<u8> {
+        format!("MZ MelonLoader.Bootstrap\0{}version.VerQueryValueA\0tail", forward).into_bytes()
+    }
+    const NEW_FORWARD: &str = r"\\?\GLOBALROOT\SystemRoot\System32\";
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            z.start_file(*name, zip::write::FileOptions::default()).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    fn game_with_old_loader() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("version.dll"), b"MZ old MelonLoader").unwrap();
+        fs::create_dir(d.path().join("MelonLoader")).unwrap();
+        fs::write(d.path().join("MelonLoader/old.txt"), b"old").unwrap();
+        d
+    }
+
+    fn no_leftovers(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.'))
+    }
+
+    #[test]
+    fn winhttp_release_is_installed_as_a_working_version_dll() {
+        let d = game_with_old_loader();
+        let z = zip_of(&[("winhttp.dll", &proxy(NEW_FORWARD)), ("MelonLoader/net472/a.dll", b"new")]);
+        install_melon_loader_zip(&z, d.path()).unwrap();
+        assert_eq!(melon_loader_state(d.path()), MelonLoaderState::Installed);
+        assert!(!d.path().join("winhttp.dll").exists());
+        assert!(!d.path().join("MelonLoader/old.txt").exists());
+        assert!(d.path().join("MelonLoader/net472/a.dll").exists());
+        let dll = fs::read(d.path().join("version.dll")).unwrap();
+        assert_eq!(dll.len(), proxy(NEW_FORWARD).len());
+        assert!(contains(&dll, b"C:\\windows\\system32\\version.VerQueryValueA\0"));
+        assert!(dll.ends_with(b"\0tail"));
+        assert!(no_leftovers(d.path()));
+    }
+
+    #[test]
+    fn older_version_dll_release_is_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let z = zip_of(&[("version.dll", &proxy("")), ("MelonLoader/a.dll", b"new")]);
+        install_melon_loader_zip(&z, d.path()).unwrap();
+        assert_eq!(fs::read(d.path().join("version.dll")).unwrap(), proxy(""));
+    }
+
+    #[test]
+    fn bad_archives_keep_the_current_loader() {
+        let p = proxy("");
+        for z in [
+            b"<html>error</html>".to_vec(),
+            zip_of(&[("MelonLoader/a.dll", b"new")]),
+            zip_of(&[("version.dll", &p)]),
+            zip_of(&[("version.dll", &p), ("MelonLoader/a.dll", b"new"), ("../evil.dll", b"x")]),
+        ] {
+            let d = game_with_old_loader();
+            assert!(install_melon_loader_zip(&z, d.path()).is_err());
+            assert_eq!(fs::read(d.path().join("version.dll")).unwrap(), b"MZ old MelonLoader");
+            assert!(d.path().join("MelonLoader/old.txt").exists());
+            assert!(no_leftovers(d.path()));
+        }
+    }
+
+    #[test]
+    fn unloadable_winhttp_install_is_reported_and_removable() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(melon_loader_state(d.path()), MelonLoaderState::Missing);
+        fs::create_dir(d.path().join("MelonLoader")).unwrap();
+        fs::write(d.path().join("winhttp.dll"), proxy(NEW_FORWARD)).unwrap();
+        fs::write(d.path().join("winmm.dll"), b"MZ some other tool").unwrap();
+        assert_eq!(melon_loader_state(d.path()), MelonLoaderState::NeedsRepair);
+        remove_melon_loader(d.path()).unwrap();
+        assert_eq!(melon_loader_state(d.path()), MelonLoaderState::Missing);
+        assert!(!d.path().join("winhttp.dll").exists());
+        assert!(d.path().join("winmm.dll").exists());
+    }
+
+    #[test]
+    fn downloads_are_verified() {
+        // printf 'MZtest' | openssl dgst -sha256 -binary | base64
+        let good = "0g3ddaQsTbVJzR+oB92fuqow0sAjkVh6LqbSfSlQeV0=";
+        assert!(verify_mod_download(b"MZtest", Some(good)).is_ok());
+        assert!(verify_mod_download(b"MZtest", None).is_ok());
+        assert!(verify_mod_download(b"MZtesT", Some(good)).is_err());
+        assert!(verify_mod_download(b"<html>404</html>", None).is_err());
+    }
+
+    #[test]
+    fn replacing_a_mod_removes_only_the_old_version() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, new) = (d.path().join("Old.dll"), d.path().join("New.dll"));
+        fs::write(&old, b"1").unwrap();
+        replace_mod_file(b"2", &new, Some(&old)).unwrap();
+        assert!(!old.exists());
+        replace_mod_file(b"3", &new, Some(&new)).unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"3");
+        assert_eq!(new.metadata().unwrap().mode() & 0o777, 0o644);
+        // A failed write leaves the installed version alone
+        assert!(replace_mod_file(b"4", &d.path().join("missing/x.dll"), Some(&new)).is_err());
+        assert!(new.exists());
+        assert!(no_leftovers(d.path()));
+    }
+
+    #[test]
+    fn hidden_mods_are_never_deleted() {
+        let m = |id: i64, path: Option<&str>| -> Mod {
+            let mut m: Mod = serde_json::from_value(serde_json::json!({
+                "_id": id, "versions": [{ "name": format!("Mod{}", id) }]
+            })).unwrap();
+            m.installed_file_path = path.map(String::from);
+            m
+        };
+        let mods = [m(1, Some("/Mods/a.dll")), m(2, Some("/Mods/b.dll")), m(3, None),
+                    m(4, Some("/Mods/~Broken/c.dll"))];
+        let ids = |v: &[i64]| v.iter().copied().collect::<HashSet<i64>>();
+        let hidden = mods_to_delete(&mods, &ids(&[1, 2, 3]), &ids(&[1]));
+        assert_eq!(hidden, vec![("Mod2".to_string(), "/Mods/b.dll".to_string())]);
+        // Shown and unchecked: the user really asked for it.
+        assert_eq!(mods_to_delete(&mods, &ids(&[1, 2, 3, 4]), &ids(&[1, 2])).len(), 1);
+    }
 }

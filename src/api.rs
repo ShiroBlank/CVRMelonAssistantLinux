@@ -54,7 +54,8 @@ pub async fn fetch_melon_loader_release() -> Result<GitHubRelease> {
 }
 
 pub async fn download_to_bytes(url: &str) -> Result<Vec<u8>> {
-    let resp = HTTP_CLIENT.get(url).send().await?;
+    // Without error_for_status an HTTP error page would be returned as if it were the file.
+    let resp = HTTP_CLIENT.get(url).send().await?.error_for_status()?;
     let bytes = resp.bytes().await?;
     Ok(bytes.to_vec())
 }

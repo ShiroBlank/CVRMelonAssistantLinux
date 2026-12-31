@@ -96,6 +96,8 @@ ChilloutVR is a **Windows-only** game running via **Steam Play (Proton)** on Lin
 WINEDLLOVERRIDES="version=n,b" %command%
 ```
 
+MelonLoader 0.7.4 and newer ship their loader as `winhttp.dll`. The assistant installs it as `version.dll`, so these launch options keep working, and adjusts the forwarding paths inside it that Wine cannot resolve (0.7.5+). If you installed MelonLoader by hand and it doesn't start, click **Install / Update MelonLoader**.
+
 ---
 
 ## Credits
